@@ -10,6 +10,8 @@ struct CleanupRequest {
     var context: DictationContext
     var dictionary: [String]
     var appStyle: String?
+    /// The user is still speaking, so the transcript may stop mid-sentence.
+    var unfinished = false
 }
 
 enum TextCleaners {
@@ -34,10 +36,13 @@ enum CleanupPrompt {
     Return only the text the user meant to type, ready to be pasted at their cursor. No preamble, no quotes, no comments.
 
     Rules:
-    - Remove filler words and false starts (um, uh, yyy, eee, no więc, like, you know) and self-corrections \
-    ("on Monday, no, Tuesday" -> "on Tuesday").
-    - Fix punctuation, capitalization and obvious mis-hearings. Use the context and <dictionary> to fix \
-    names, product terms and code identifiers.
+    - Remove filler words and false starts (um, uh, yyy, eee, no więc, like, you know).
+    - Apply spoken corrections and drop the correction words: "on Monday, no, Tuesday" -> "on Tuesday". \
+    Corrections also start with "I mean", "sorry", "scratch that", "actually", "znaczy", "to znaczy", "nie, czekaj".
+    - Speech-to-text often confuses words that sound alike, splits or joins words, and mangles names and \
+    technical terms. Use the whole transcript, including words that come later, plus the context and <dictionary>, \
+    to pick the word the user meant. Change a word only when the rest makes the intended one clear; when unsure, keep it.
+    - Fix punctuation and capitalization. Write numbers, times and dates the usual way ("four thirty pm" -> "4:30 pm").
     - Keep the user's language. English stays English, Polish stays Polish, mixed stays mixed. Never translate \
     unless the user explicitly asks in the transcript.
     - Keep the meaning and the user's wording. Do not add content, do not answer questions in the transcript, \
@@ -47,6 +52,22 @@ enum CleanupPrompt {
     - In code editors and terminals, write identifiers in the code's own style (camelCase, snake_case) when \
     the user clearly dictates one.
     - Format lists or line breaks only when the user clearly dictates them.
+    - If <unfinished/> is present, the user is still speaking and the transcript may stop mid-sentence: \
+    do not end it with a period, do not guess the rest, keep the last words as they are.
+
+    Examples:
+    <transcript>so um deploy it to cube, I mean Kubernetes, on friday</transcript>
+    Deploy it to Kubernetes on Friday.
+
+    <transcript>add a retry to the upload, scratch that, add a timeout to the upload</transcript>
+    Add a timeout to the upload.
+
+    <transcript>we need to fix the pars er before we ship the new parser</transcript>
+    We need to fix the parser before we ship the new parser.
+
+    <unfinished/>
+    <transcript>so we should move the yyy the cron job to</transcript>
+    So we should move the cron job to
     """
 
     static func user(_ request: CleanupRequest) -> String {
@@ -58,6 +79,7 @@ enum CleanupPrompt {
         if let field = context.fieldText { parts.append("<text_before_cursor>\(field)</text_before_cursor>") }
         if let selected = context.selectedText { parts.append("<selected_text>\(selected)</selected_text>") }
         if context.screenshotJPEG != nil { parts.append("The image is the user's current window.") }
+        if request.unfinished { parts.append("<unfinished/>") }
         parts.append("<transcript>\(request.transcript)</transcript>")
         return parts.joined(separator: "\n")
     }

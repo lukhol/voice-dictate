@@ -57,7 +57,34 @@ private func runBenchmark(_ path: String, engine: String?) -> Never {
     exit(0)
 }
 
+/// `VoiceDictate --clean "<transcript>" [--unfinished]` runs only the LLM cleanup, for comparing prompts.
+private func runCleanup(_ transcript: String, unfinished: Bool) -> Never {
+    let config = Config.load()
+    guard let cleaner = TextCleaners.make(config) else {
+        print("error: no API key for \(config.llmProvider)")
+        exit(1)
+    }
+    let done = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            let context = DictationContext(appName: "Terminal", bundleId: "com.apple.Terminal")
+            let start = Date()
+            let cleaned = try await cleaner.clean(CleanupRequest(transcript: transcript, context: context, dictionary: config.dictionary,
+                                                                 appStyle: nil, unfinished: unfinished))
+            print("clean (\(String(format: "%.1f", Date().timeIntervalSince(start)))s): \(cleaned)")
+        } catch {
+            print("error: \(error)")
+        }
+        done.signal()
+    }
+    done.wait()
+    exit(0)
+}
+
 let arguments = CommandLine.arguments
+if arguments.count >= 3, arguments[1] == "--clean" {
+    runCleanup(arguments[2], unfinished: arguments.dropFirst(3).contains("--unfinished"))
+}
 if arguments.count >= 3, arguments[1] == "--bench" {
     runBenchmark(arguments[2], engine: arguments.count > 3 ? arguments[3] : nil)
 }

@@ -26,11 +26,15 @@ struct Config: Codable {
     var appStyles: [String: String] = [:]
     /// Apps whose content never leaves the machine (no AX text, no screenshot, no LLM).
     var privateApps: [String] = ["com.1password.1password", "com.apple.keychainaccess", "com.apple.Passwords"]
+    /// Tap to start and stop, or hold to talk. Written like "⌃⌥⌘D" or "F18"; null turns it off.
+    var hotkey: String? = "⌃⌥⌘D"
+    /// Hold right Option to talk.
+    var rightOptionKey: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case llmProvider, anthropicApiKey, anthropicModel, openaiApiKey, openaiModel, openaiBaseURL
         case openaiReasoningEffort, sttEngine, whisperModel, language, useLLM, useScreenshot
-        case minWordsForLLM, dictionary, appStyles, privateApps
+        case minWordsForLLM, dictionary, appStyles, privateApps, hotkey, rightOptionKey
     }
 
     init() {}
@@ -54,6 +58,9 @@ struct Config: Codable {
         dictionary = try c.decodeIfPresent([String].self, forKey: .dictionary) ?? d.dictionary
         appStyles = try c.decodeIfPresent([String: String].self, forKey: .appStyles) ?? d.appStyles
         privateApps = try c.decodeIfPresent([String].self, forKey: .privateApps) ?? d.privateApps
+        // A missing key gets the default; an explicit null turns the shortcut off.
+        hotkey = c.contains(.hotkey) ? try c.decodeIfPresent(String.self, forKey: .hotkey) : d.hotkey
+        rightOptionKey = try c.decodeIfPresent(Bool.self, forKey: .rightOptionKey) ?? d.rightOptionKey
     }
 
     /// Writes null for unset optionals so every setting shows up in config.json.
@@ -75,6 +82,8 @@ struct Config: Codable {
         try c.encode(dictionary, forKey: .dictionary)
         try c.encode(appStyles, forKey: .appStyles)
         try c.encode(privateApps, forKey: .privateApps)
+        try c.encode(hotkey, forKey: .hotkey)
+        try c.encode(rightOptionKey, forKey: .rightOptionKey)
     }
 
     var anthropicKey: String? { key(anthropicApiKey, env: "ANTHROPIC_API_KEY") }

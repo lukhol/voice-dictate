@@ -41,6 +41,12 @@ enum ContextReader {
         return context
     }
 
+    static func focusedFieldText() -> String? {
+        let systemWide = AXUIElementCreateSystemWide()
+        guard let focused: AXUIElement = attribute(systemWide, kAXFocusedUIElementAttribute) else { return nil }
+        return attribute(focused, kAXValueAttribute)
+    }
+
     /// Screen rectangle of the text cursor, in Accessibility coordinates. nil where the app doesn't expose it.
     static func caretRect(app: NSRunningApplication) -> CGRect? {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)

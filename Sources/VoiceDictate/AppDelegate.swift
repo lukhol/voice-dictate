@@ -2,6 +2,10 @@ import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private enum State { case loading, idle, recording, working, error(String) }
+    private enum Trigger { case rightOption, shortcut }
+
+    /// A shortcut released sooner than this was a tap: recording goes on until the next tap.
+    private static let holdThreshold: TimeInterval = 0.4
 
     private var config = Config.load()
     private var statusItem: NSStatusItem!
@@ -13,9 +17,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let recorder = AudioRecorder()
     private lazy var engine: SpeechEngine = SpeechEngines.make(config)
     private let overlay = Overlay()
-    private var previewTask: Task<Void, Never>?
-    private lazy var hotkey = HotkeyMonitor(onPress: { [weak self] in self?.startRecording() },
-                                            onRelease: { [weak self] in self?.stopRecording() })
+    private var previewTask: Task<LiveCleanup?, Never>?
+    private lazy var rightOptionMonitor = HotkeyMonitor(onPress: { [weak self] in self?.rightOptionDown() },
+                                                        onRelease: { [weak self] in self?.rightOptionUp() })
+    private lazy var shortcutMonitor = ShortcutMonitor(onPress: { [weak self] in self?.shortcutDown() },
+                                                       onRelease: { [weak self] in self?.shortcutUp() })
+    private var activeTrigger: Trigger?
+    private var recordingStarted = Date()
+    private var tapToStop = false
     private var pendingContext: Task<DictationContext?, Never>?
     private var lastRaw: String?
     private var busy = false
@@ -25,7 +34,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setUpMenu()
         set(.loading)
         Log.info("started, accessibility trusted: \(trusted)")
-        hotkey.start()
+        rightOptionMonitor.start()
+        registerShortcut()
         watchAccessibility()
         Task {
             guard await AudioRecorder.requestPermission() else {
@@ -52,14 +62,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard now != self.trusted else { return }
             self.trusted = now
             Log.info("accessibility trusted: \(now)")
-            if now { self.hotkey.restart() }
+            if now { self.rightOptionMonitor.restart() }
             self.set(self.currentState)
         }
     }
 
-    private func startRecording() {
+    private func registerShortcut() {
+        shortcutMonitor.unregister()
+        guard let text = config.hotkey else { return }
+        guard let shortcut = Shortcut(text) else {
+            Log.info("hotkey \"\(text)\" not understood")
+            return
+        }
+        let registered = shortcutMonitor.register(shortcut)
+        Log.info("hotkey \(text): " + (registered ? "registered" : "taken by another app"))
+    }
+
+    private func rightOptionDown() {
+        guard config.rightOptionKey else { return }
+        startRecording(by: .rightOption)
+    }
+
+    private func rightOptionUp() {
+        guard activeTrigger == .rightOption else { return }
+        stopRecording()
+    }
+
+    /// Mouse software such as Logi Options+ may send the shortcut as one instant press and release
+    /// even while the button is held; the tap mode keeps that usable.
+    private func shortcutDown() {
+        if activeTrigger == .shortcut && tapToStop { stopRecording() } else { startRecording(by: .shortcut) }
+    }
+
+    private func shortcutUp() {
+        guard activeTrigger == .shortcut, !tapToStop else { return }
+        if Date().timeIntervalSince(recordingStarted) < Self.holdThreshold { tapToStop = true } else { stopRecording() }
+    }
+
+    private func startRecording(by trigger: Trigger) {
         Log.info("hotkey down")
-        guard !busy else { return }
+        guard !busy, activeTrigger == nil else { return }
         guard let app = ContextReader.frontmostApp() else { return }
         do {
             try recorder.start()
@@ -67,6 +109,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             set(.error("Mic: \(error.localizedDescription)"))
             return
         }
+        activeTrigger = trigger
+        tapToStop = false
+        recordingStarted = Date()
         set(.recording)
         overlay.show(caret: ContextReader.caretRect(app: app))
         // Read context now: after the paste the selection and field text are gone.
@@ -80,12 +125,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return context
         }
-        previewTask = Task { [weak self] in await self?.preview(config) }
+        let contextTask = pendingContext
+        previewTask = Task { [weak self] in await self?.preview(config, contextTask: contextTask) ?? nil }
     }
 
-    /// Re-transcribes the growing recording so the words show up while the user speaks.
-    private func preview(_ config: Config) async {
+    /// Re-transcribes the growing recording so the words show up while the user speaks; finished sentences
+    /// get cleaned up by the LLM on the way, so the preview is close to what will be pasted.
+    private func preview(_ config: Config, contextTask: Task<DictationContext?, Never>?) async -> LiveCleanup? {
         await engine.beginRecording()
+        let liveCleanup = LiveCleanup.make(config, context: await contextTask?.value)
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 350_000_000)
             let samples = recorder.snapshot()
@@ -93,29 +141,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let text = try? await engine.transcribe(samples, language: config.language, dictionary: config.dictionary),
                   !Task.isCancelled, !text.isEmpty
             else { continue }
-            await MainActor.run { self.overlay.update(text) }
+            let preview = await liveCleanup?.preview(of: text) ?? LivePreview(cleaned: text, raw: "")
+            await MainActor.run { self.overlay.update(text: preview.cleaned, pending: preview.raw) }
         }
+        return liveCleanup
     }
 
     private func stopRecording() {
         Log.info("hotkey up")
+        activeTrigger = nil
+        tapToStop = false
         guard case .recording = currentState else { return }
         let samples = recorder.stop()
+        let previewTask = self.previewTask
         previewTask?.cancel()
-        previewTask = nil
+        self.previewTask = nil
         let contextTask = pendingContext
         pendingContext = nil
         // Under ~0.3 s is an accidental key tap, not speech.
         guard samples.count > 16_000 * 3 / 10 else {
             overlay.hide()
             set(.idle)
+            Task { _ = await previewTask?.value?.stop(keeping: "") }
             return
         }
         busy = true
         set(.working)
         Task {
             let started = Date()
-            let text = await process(samples, context: await contextTask?.value)
+            let text = await process(samples, context: await contextTask?.value, liveCleanup: await previewTask?.value)
             await MainActor.run {
                 self.overlay.hide()
                 if let text, !text.isEmpty {
@@ -128,7 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func process(_ samples: [Float], context: DictationContext?) async -> String? {
+    private func process(_ samples: [Float], context: DictationContext?, liveCleanup: LiveCleanup?) async -> String? {
         let config = self.config
         let raw: String
         let started = Date()
@@ -140,12 +194,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Log.info(String(format: "transcribed %.1fs of audio in %.2fs", Double(samples.count) / 16_000, Date().timeIntervalSince(started)))
         await MainActor.run { self.lastRaw = raw }
+        let preview: LivePreview
+        if let liveCleanup {
+            Log.info("live cleanup: \(await liveCleanup.stop(keeping: raw)) LLM calls for \(raw.split(separator: " ").count) words")
+            preview = await liveCleanup.preview(of: raw)
+        } else {
+            preview = LivePreview(cleaned: "", raw: raw)
+        }
         guard let context, config.useLLM, let cleaner = TextCleaners.make(config),
               raw.split(separator: " ").count >= config.minWordsForLLM || context.selectedText != nil
         else { return raw }
-        await MainActor.run { self.overlay.update(raw + "  ✎", secondary: true) }
+        await MainActor.run { self.overlay.showCorrecting(text: preview.cleaned, pending: preview.raw) }
+        let cleanStarted = Date()
+        if let cleaned = await liveCleanup?.finalCleanup(for: raw) {
+            Log.info(String(format: "used the live cleanup made at the last pause, waited %.2fs", Date().timeIntervalSince(cleanStarted)))
+            return cleaned
+        }
         do {
-            let cleanStarted = Date()
             let cleaned = try await cleaner.clean(CleanupRequest(transcript: raw, context: context, dictionary: config.dictionary,
                                                                  appStyle: config.appStyles[context.bundleId]))
             Log.info(String(format: "cleaned up in %.2fs", Date().timeIntervalSince(cleanStarted)))
@@ -163,7 +228,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let (symbol, text): (String, String) = {
             switch state {
             case .loading: return ("hourglass", "Loading speech model… (the first run downloads it)")
-            case .idle: return ("mic", "Ready - hold right ⌥ to dictate")
+            case .idle: return ("mic", readyText)
             case .recording: return ("mic.fill", "Recording…")
             case .working: return ("ellipsis.circle", "Transcribing…")
             case .error(let message): return ("exclamationmark.triangle", message)
@@ -173,6 +238,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.contentTintColor = { if case .recording = state { return .systemRed }; return nil }()
         statusLine.title = trusted ? text : "⚠️ Grant Accessibility in System Settings, then Restart"
         if case .error = state { Log.info("error: \(text)") }
+    }
+
+    private var readyText: String {
+        let keys = [config.rightOptionKey ? "hold right ⌥" : nil, config.hotkey.map { "tap or hold \($0)" }].compactMap { $0 }
+        return keys.isEmpty ? "Ready - no dictation key set in config" : "Ready - " + keys.joined(separator: " or ")
     }
 
     private func setUpMenu() {
@@ -231,6 +301,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let whisperBefore = config.whisperModel
         config = Config.load()
         refreshToggles()
+        registerShortcut()
+        set(currentState)
         if config.sttEngine != engineBefore || config.whisperModel != whisperBefore { restart() }
     }
 
